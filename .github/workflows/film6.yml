@@ -1,0 +1,90 @@
+name: film6
+# Python picture render. Input and output are AES-256-CBC encrypted with the SCENE_KEY secret.
+on:
+  workflow_dispatch:
+    inputs:
+      ranges:
+        description: "Frame ranges, one job each: 0-1599,1600-3199"
+        required: true
+      crf:
+        required: false
+        default: "18"
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+    steps:
+      - id: p
+        env:
+          RANGES: ${{ inputs.ranges }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os, json
+          print("matrix=" + json.dumps([{"id": i, "range": p.strip()} for i, p in enumerate(os.environ["RANGES"].split(","))]))
+          PY
+  render:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tools
+        timeout-minutes: 15
+        run: |
+          pip install -q numpy==2.5.5 pillow==13.0.0 imageio-ffmpeg
+          mkdir -p bin && ln -s "$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" bin/ffmpeg
+          echo "$PWD/bin" >> "$GITHUB_PATH"
+      - name: Open the bundle
+        env:
+          SCENE_KEY: ${{ secrets.SCENE_KEY }}
+        run: |
+          curl -fsSL --retry 5 -o b.enc "https://github.com/$GITHUB_REPOSITORY/releases/download/film6/bundle.enc"
+          mkdir -p work pack
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCENE_KEY -in b.enc | tar x -C work
+      - name: Render
+        working-directory: work
+        env:
+          K: "1"
+          FPS: "25"
+          PAD: "1"
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          CRF: ${{ inputs.crf }}
+          RANGE: ${{ matrix.range }}
+        run: |
+          START=$(date +%s); T0=$(ls build/text | wc -l)
+          python - <<'PY'
+          import os, subprocess, sys
+          a, b = map(int, os.environ["RANGE"].split("-")); b += 1; n = min(4, b - a)
+          e = [a + (b - a) * i // n for i in range(n + 1)]
+          P = [subprocess.Popen([sys.executable, "-X", "utf8", "tools/film.py", "part", repr(x / 25), repr(y / 25), f"../pack/p{x:05d}.mp4"], stdout=open(f"../pack/l{x}.txt", "w"), stderr=subprocess.STDOUT) for x, y in zip(e, e[1:])]
+          sys.exit(max(abs(p.wait()) for p in P))
+          PY
+          echo "seconds: $(( $(date +%s) - START ))"
+          [ "$(ls build/text | wc -l)" = "$T0" ] || { echo "a text picture was missing"; exit 1; }
+      - name: Seal the results
+        if: always()
+        env:
+          SCENE_KEY: ${{ secrets.SCENE_KEY }}
+        run: |
+          mkdir -p out pack
+          tar cf - -C pack . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCENE_KEY -out "out/sealed-${{ matrix.id }}.enc"
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: film6-${{ matrix.id }}
+          path: out
+          retention-days: 2
+          compression-level: 0
